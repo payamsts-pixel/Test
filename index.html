@@ -256,14 +256,53 @@ async function boot() {
   worker.postMessage({ type: "init", wasm, vad, para }, [wasm, vad, para]);
 }
 
-async function loadModelBytes(buf, name) {
+function openDB() {
+  return new Promise((res, rej) => {
+    const req = indexedDB.open("tinyasr-cache", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("models");
+    req.onsuccess = () => res(req.result);
+    req.onerror = () => rej(req.error);
+  });
+}
+async function idbGet(key) {
+  try {
+    const db = await openDB();
+    return await new Promise((res, rej) => {
+      const req = db.transaction("models", "readonly").objectStore("models").get(key);
+      req.onsuccess = () => res(req.result || null);
+      req.onerror = () => rej(req.error);
+    });
+  } catch { return null; }
+}
+async function idbPut(key, val) {
+  try {
+    const db = await openDB();
+    await new Promise((res, rej) => {
+      const tx = db.transaction("models", "readwrite");
+      tx.objectStore("models").put(val, key);
+      tx.oncomplete = res;
+      tx.onerror = () => rej(tx.error);
+    });
+  } catch {}
+}
+
+async function loadModelBytes(buf, name, saveCache = true) {
   if (!wasmReady) return;
   status(`در حال بارگذاری مدل ${esc(name)}…`);
   const raw = await gunzip(buf);
-  worker.postMessage({ type: "model", buf: raw }, [raw]);
+  if (saveCache) await idbPut("en-fa.tzf", raw);
+  const copy = raw.slice(0);
+  worker.postMessage({ type: "model", buf: copy }, [copy]);
 }
 
 async function tryAutoFetchModel() {
+  const cached = await idbGet("en-fa.tzf");
+  if (cached) {
+    status("در حال بارگذاری مدل از حافظه کش گوشی…");
+    const copy = cached.slice(0);
+    worker.postMessage({ type: "model", buf: copy }, [copy]);
+    return;
+  }
   if (location.protocol === "file:") return;
   for (const name of ["en-fa.tzf.gz", "en-fa.tzf"]) {
     try {
@@ -276,9 +315,9 @@ async function tryAutoFetchModel() {
         const { done, value } = await rd.read();
         if (done) break;
         parts.push(value); got += value.length;
-        status(`در حال دانلود خودکار مدل… <progress value="${got}" max="${total}"></progress> ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`);
+        status(`در حال دانلود خودکار مدل (فقط بار اول)… <progress value="${got}" max="${total}"></progress> ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`);
       }
-      await loadModelBytes(await new Blob(parts).arrayBuffer(), name);
+      await loadModelBytes(await new Blob(parts).arrayBuffer(), name, true);
       return;
     } catch {}
   }
@@ -287,7 +326,7 @@ async function tryAutoFetchModel() {
 $("model-file").onchange = async () => {
   const f = $("model-file").files[0];
   if (!f) return;
-  await loadModelBytes(await f.arrayBuffer(), f.name);
+  await loadModelBytes(await f.arrayBuffer(), f.name, true);
 };
 
 async function openMic(onChunk) {
